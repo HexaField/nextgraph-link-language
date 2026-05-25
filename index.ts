@@ -28,10 +28,8 @@ import * as api from "./src/nextgraph-api.js";
 import { diffToTriples, linkToTriple, tripleKey } from "./src/translate.js";
 
 // Adapter imports (interfaces for singletons, Deno impls for init)
-import { initTransport } from "./src/transport.js";
-import { DenoTransport } from "./src/transport-deno.js";
-import { initStorage } from "./src/storage-interface.js";
-import { DenoStorageAdapter } from "./src/storage-deno.js";
+import { initTransport, initStorage } from "./src/adapters.js";
+import { DenoTransport, DenoStorageAdapter } from "./src/adapters-deno.js";
 
 // ---------------------------------------------------------------------------
 // Template Variables

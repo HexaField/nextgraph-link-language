@@ -16,8 +16,8 @@
  *   GET    /sync?since=<revision>       — get changes since revision
  */
 
-import { getTransport } from "./transport.js";
-import type { TransportResponse } from "./transport.js";
+import { getTransport } from "./adapters.js";
+import type { TransportResponse } from "./adapters.js";
 
 // ---------------------------------------------------------------------------
 // Types
