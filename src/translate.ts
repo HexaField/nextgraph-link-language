@@ -31,13 +31,34 @@ function ensureUri(value: string): string {
 
 /**
  * Decode a potentially-wrapped literal URI back to a string.
+ *
+ * Defensive against non-string terms: a SPARQL-star backend can bind a
+ * subject/object to a quoted-triple OBJECT (`{subject,predicate,object}`) rather
+ * than an IRI string. Such rows are not base link triples and must never reach
+ * here, but if one slips through we coerce to "" rather than throwing
+ * `uri.startsWith is not a function` — a single bad row must not abort a fold.
  */
-function decodeUri(uri: string): string {
+function decodeUri(uri: unknown): string {
+    if (typeof uri !== "string") return "";
     if (uri === "urn:ad4m:empty") return "";
     if (uri.startsWith("literal://string:")) {
         return decodeURIComponent(uri.slice("literal://string:".length));
     }
     return uri;
+}
+
+/**
+ * A base link triple has plain string IRI terms for subject/predicate/object.
+ * RDF-star annotation rows (reified metadata) bind a term to a quoted-triple
+ * object and are NOT links — the fold must skip them.
+ */
+export function isBaseTriple(triple: NextGraphTriple): boolean {
+    return (
+        typeof triple.subject === "string" &&
+        typeof triple.predicate === "string" &&
+        typeof triple.object === "string" &&
+        !triple.predicate.startsWith("http://nextgraph.org/core/")
+    );
 }
 
 // ---------------------------------------------------------------------------

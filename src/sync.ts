@@ -17,7 +17,7 @@
 import type { PerspectiveDiff, LinkExpression } from "./types.js";
 import * as store from "./store.js";
 import * as api from "./nextgraph-api.js";
-import { tripleToLink, tripleKey } from "./translate.js";
+import { tripleToLink, tripleKey, isBaseTriple } from "./translate.js";
 import type { NextGraphTriple } from "./nextgraph-api.js";
 
 // ---------------------------------------------------------------------------
@@ -66,9 +66,14 @@ export function unmarkTripleKnown(key: string): void {
  * 4. Apply the diff to the local cache.
  */
 export async function performSync(): Promise<PerspectiveDiff> {
-    const currentRevision = store.getRevision() || undefined;
+    // `since` is the head we have FOLDED, never the AD4M revision — commit()
+    // advances the revision to the shared store's global head (which may already
+    // carry unfolded peer triples), so reusing it would let the gateway's
+    // `since === head → unchanged` short-circuit skip peer triples we never
+    // materialised. See store.getSyncCursor.
+    const since = store.getSyncCursor() || undefined;
 
-    const syncResp = await api.syncSince(currentRevision);
+    const syncResp = await api.syncSince(since);
 
     if (!syncResp) {
         // Gateway unreachable / errored — no convergence this cycle. Return an
@@ -77,17 +82,27 @@ export async function performSync(): Promise<PerspectiveDiff> {
         return { additions: [], removals: [] };
     }
 
-    // Bind to the native revision (content hash of the native head set).
+    // Bind the AD4M revision to the native head (content hash of the head set).
     if (syncResp.revision !== null && syncResp.revision !== undefined) {
         store.setRevision(syncResp.revision);
     }
 
     if (syncResp.unchanged) {
-        // Local replica already at the native head.
+        // We have already folded the native head this cursor points at.
         return { additions: [], removals: [] };
     }
 
-    return foldAuthoritativeSet(syncResp.triples);
+    const diff = foldAuthoritativeSet(syncResp.triples);
+
+    // Advance the fold cursor ONLY now — every triple up to this native head is
+    // materialised in the local cache, so a subsequent `since === head` genuinely
+    // means "converged". Advancing earlier (e.g. in commit) reintroduces the
+    // false-`unchanged` stall this cursor exists to prevent.
+    if (syncResp.revision !== null && syncResp.revision !== undefined) {
+        store.setSyncCursor(syncResp.revision);
+    }
+
+    return diff;
 }
 
 /**
@@ -102,6 +117,11 @@ export function foldAuthoritativeSet(remoteTriples: NextGraphTriple[]): Perspect
 
     const additions: LinkExpression[] = [];
     for (const t of remoteTriples) {
+        // Defensive: the gateway filters annotation rows at the SPARQL level
+        // (`FILTER(isIRI(?s))`), but never let one non-base row (a quoted-triple
+        // subject/object, or a `core/*` metadata predicate) reach tripleToLink
+        // and abort the whole fold. Skip it — base link triples only.
+        if (!isBaseTriple(t)) continue;
         const key = tripleKey(t);
         remoteKeys.add(key);
         if (!_knownTripleKeys.has(key)) {

@@ -15,10 +15,10 @@ import type { Transport, TransportResponse } from "../src/adapters.js";
 import { initTransport } from "../src/adapters.js";
 import * as store from "../src/store.js";
 import * as api from "../src/nextgraph-api.js";
-import { performSync, resetKnownTriples, markTriplesKnown } from "../src/sync.js";
+import { performSync, resetKnownTriples, markTriplesKnown, foldAuthoritativeSet } from "../src/sync.js";
 import { linkToTriple, tripleKey } from "../src/translate.js";
 import type { NextGraphTriple } from "../src/nextgraph-api.js";
-import type { LinkExpression } from "../src/types.js";
+import type { LinkExpression, PerspectiveDiff } from "../src/types.js";
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -166,7 +166,7 @@ describe("sync: performSync folds the native CRDT projection", () => {
     });
 
     it("returns empty diff and does not re-add when native head is unchanged", async () => {
-        store.setRevision("rev-native-head");
+        store.setSyncCursor("rev-native-head");
         mockTransport.respond("/sync", 200, {
             revision: "rev-native-head",
             triples: [],
@@ -176,6 +176,65 @@ describe("sync: performSync folds the native CRDT projection", () => {
         const diff = await performSync();
         assert.equal(diff.additions.length, 0);
         assert.equal(diff.removals.length, 0);
+    });
+
+    // Regression: the gateway fronts a SHARED native store, so committing our
+    // own links advances the AD4M revision to the store's global head — which
+    // already contains a peer's concurrently-committed triples we have NOT
+    // folded. If that revision were sent as the sync `since`, the gateway's
+    // `since === head → unchanged` short-circuit would suppress the peer triples
+    // and the replica would stall at its own writes (the exact C1 A=10/B=10
+    // stall). The sync cursor must be the FOLDED head, not the commit revision.
+    it("folds peer triples already in the head after a local commit advanced the AD4M revision", async () => {
+        const sharedHead = "shared-native-head-including-unfolded-peer";
+        // Simulate commit(): AD4M revision jumps to the shared global head.
+        store.setRevision(sharedHead);
+
+        const peerTriple = makeTriple({
+            subject: "ad4m://peer/1",
+            object: "ad4m://peer-msg/1",
+        });
+
+        // A `since`-aware gateway: `unchanged` iff the caller's cursor already
+        // equals the head. A client that (wrongly) sent the commit revision as
+        // `since` would receive `unchanged` and never fold the peer triple.
+        const sinceAware: Transport = {
+            async fetch(
+                url: string,
+                _method: string,
+                _headers: Record<string, string>,
+                _body: string,
+            ): Promise<TransportResponse> {
+                const since = new URL(url).searchParams.get("since");
+                if (since === sharedHead) {
+                    return {
+                        status: 200,
+                        headers: {},
+                        body: JSON.stringify({ revision: sharedHead, triples: [], unchanged: true }),
+                    };
+                }
+                return {
+                    status: 200,
+                    headers: {},
+                    body: JSON.stringify({ revision: sharedHead, triples: [peerTriple], unchanged: false }),
+                };
+            },
+        };
+        initTransport(sinceAware);
+
+        const diff = await performSync();
+
+        assert.equal(
+            diff.additions.length,
+            1,
+            "peer triple must be folded, not suppressed by a false `unchanged`",
+        );
+        assert.equal(diff.additions[0].data.source, "ad4m://peer/1");
+        assert.equal(store.allLinks().links.length, 1);
+
+        // And the fold cursor now equals the head, so the next cycle is a genuine
+        // no-op (converged) rather than another full fetch.
+        assert.equal(store.getSyncCursor(), sharedHead);
     });
 
     it("does not re-add a triple already folded (idempotent across syncs)", async () => {
@@ -193,6 +252,47 @@ describe("sync: performSync folds the native CRDT projection", () => {
         const diff2 = await performSync();
         assert.equal(diff2.additions.length, 0);
         assert.equal(diff2.removals.length, 0);
+    });
+
+    // Regression: the gateway stores link metadata as RDF-star annotation
+    // triples (`<< s p o >> <http://nextgraph.org/core/author> "…"`). A naive
+    // `SELECT ?s ?p ?o` also matches those reified statements, binding ?s to a
+    // quoted-triple OBJECT (a `{subject,predicate,object}` structure), not an IRI
+    // string. Before the guard, folding such a row called `decodeUri` on an
+    // object → `uri.startsWith is not a function`, which aborted the ENTIRE fold
+    // every sync cycle — the exact NextGraph A=10/B=10 C1 stall. The fold must
+    // skip non-base rows and materialise only the real link triple.
+    it("skips RDF-star annotation rows without crashing the fold", () => {
+        const baseTriple = makeTriple();
+
+        // A quoted-triple-subject annotation row (what a SPARQL-star backend
+        // returns for `<< s p o >> <core/author> "…"` under a bare ?s ?p ?o).
+        const quotedSubjectRow = {
+            subject: {
+                subject: { type: "uri", value: "ad4m://subject/1" },
+                predicate: { type: "uri", value: "ad4m://predicate/knows" },
+                object: { type: "uri", value: "ad4m://object/1" },
+            },
+            predicate: "http://nextgraph.org/core/author",
+            object: "did:key:z6MkTest",
+        } as unknown as NextGraphTriple;
+
+        // A string-subject-but-core-predicate metadata row.
+        const corePredicateRow = makeTriple({
+            predicate: "http://nextgraph.org/core/timestamp",
+            object: "2026-01-01T00:00:00.000Z",
+        });
+
+        let diff!: PerspectiveDiff;
+        assert.doesNotThrow(() => {
+            diff = foldAuthoritativeSet([baseTriple, quotedSubjectRow, corePredicateRow]);
+        });
+
+        // Only the one real base link triple is folded; both annotation rows drop.
+        assert.equal(diff.additions.length, 1);
+        assert.equal(diff.additions[0].data.source, "ad4m://subject/1");
+        assert.equal(diff.additions[0].data.target, "ad4m://object/1");
+        assert.equal(store.allLinks().links.length, 1);
     });
 
     it("returns an empty diff (no fake full-fetch) when the gateway errors", async () => {

@@ -86,7 +86,7 @@ Use `ad4m-cli` to publish `build/bundle.js` with the template parameters:
 | Capability | Status | Notes |
 |------------|--------|-------|
 | `perspective-commit` | ✅ | Writes triples via NextGraph `sparql_update`; returns the native commit revision |
-| `perspective-sync` | ✅ | Folds NextGraph's native commit DAG; `currentRevision` is a native content hash (head-set digest) |
+| `perspective-sync` | ✅ | Folds NextGraph's native commit DAG; `currentRevision` is a native content hash (head-set digest). **Live C1 verified**: two co-located executors sharing one gateway reach 20/20 links in ~5.0 s, removals converge in ~6.1 s |
 | `perspective-query` | ✅ | Local indexed cache (by source, target, predicate), derived from the native store |
 | `peers` | ✅ | Basic peer tracking |
 | `telepresence` | ❌ | No ephemeral messaging API in NextGraph yet |

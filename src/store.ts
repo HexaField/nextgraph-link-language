@@ -210,6 +210,7 @@ export function allLinks(): Perspective {
 // ---------------------------------------------------------------------------
 
 const REVISION_KEY = "revision";
+const SYNC_CURSOR_KEY = "sync-cursor";
 
 export function getRevision(): string | null {
     return getStorage().get(REVISION_KEY);
@@ -217,6 +218,28 @@ export function getRevision(): string | null {
 
 export function setRevision(rev: string): void {
     getStorage().put(REVISION_KEY, rev);
+}
+
+/**
+ * The native head this replica has actually FOLDED into its local cache —
+ * distinct from the AD4M revision above.
+ *
+ * The gateway fronts a shared native store, so `commit()` advances the AD4M
+ * revision to the store's global head, which on a shared store may already
+ * include a peer's concurrently-committed triples this replica has NOT folded.
+ * If that revision were reused as the sync `since`, the gateway's
+ * `since === head → unchanged` short-circuit would suppress the very sync that
+ * delivers those peer triples, and the replica would stall at its own writes.
+ *
+ * The sync cursor therefore advances ONLY after a successful fold (see
+ * `performSync`), so `since` always means "the head I have fully materialised".
+ */
+export function getSyncCursor(): string | null {
+    return getStorage().get(SYNC_CURSOR_KEY);
+}
+
+export function setSyncCursor(cursor: string): void {
+    getStorage().put(SYNC_CURSOR_KEY, cursor);
 }
 
 // ---------------------------------------------------------------------------

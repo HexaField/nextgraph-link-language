@@ -87,6 +87,19 @@ async function initBroker(): Promise<void> {
 }
 
 async function loadOrCreateWallet(storagePath: string, password?: string): Promise<void> {
+    // Idempotent AND serialized: both C1 agents hit `/wallet/init` against this
+    // shared gateway. Running through the WASM lock means the second caller
+    // waits for the first to finish, then sees the wallet already loaded and
+    // returns — re-opening/re-creating would restart the session out from under
+    // in-flight WASM calls and drop the shared store.
+    return withWasmLock(() => loadOrCreateWalletInner(storagePath, password));
+}
+
+async function loadOrCreateWalletInner(storagePath: string, password?: string): Promise<void> {
+    if (walletLoaded && session) {
+        return;
+    }
+
     if (!fs.existsSync(storagePath)) {
         fs.mkdirSync(storagePath, { recursive: true });
     }
@@ -177,6 +190,23 @@ async function loadOrCreateWallet(storagePath: string, password?: string): Promi
 }
 
 // ---------------------------------------------------------------------------
+// WASM access serialization
+// ---------------------------------------------------------------------------
+
+// The @ng-org/nextgraph WASM session is single-threaded and NOT reentrant:
+// two concurrent `sparql_query` / `sparql_update` / `branch_history` calls on
+// the same session drop connections mid-response ("connection closed before
+// message completed" on the client). Both C1 executors sync every 3s and write
+// concurrently, so serialize every native call through a promise-chain mutex.
+let _wasmLock: Promise<unknown> = Promise.resolve();
+function withWasmLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = _wasmLock.then(fn, fn);
+    // Keep the chain alive regardless of this call's outcome.
+    _wasmLock = run.then(() => undefined, () => undefined);
+    return run as Promise<T>;
+}
+
+// ---------------------------------------------------------------------------
 // NURI helpers
 // ---------------------------------------------------------------------------
 
@@ -208,7 +238,7 @@ function escapeValue(val: string): string {
 async function nativeHistory(): Promise<NativeHistory> {
     if (!session) return { history: [], swimlane_state: [] };
     try {
-        const res: any = await ng.branch_history(session, docNuri());
+        const res: any = await withWasmLock(() => ng.branch_history(session, docNuri()));
         if (res && Array.isArray(res.history)) {
             return {
                 history: res.history as NativeHistory["history"],
@@ -251,9 +281,16 @@ async function queryAllTriples(filter?: {
         whereClause = `?s <${filter.predicate}> ?o . BIND(<${filter.predicate}> AS ?p) .`;
     }
 
+    // FILTER(isIRI(?s)) drops the RDF-star ANNOTATION rows we write for link
+    // metadata: `<< s p o >> <http://nextgraph.org/core/author> "…"`. A bare
+    // `?s ?p ?o` also matches those reified statements, binding ?s to a
+    // quoted-triple OBJECT (not an IRI). Folding such a row crashes the client
+    // (`uri.startsWith` on a non-string), so exclude them at the source — the
+    // base link triples always have IRI subjects.
     const query = `
         SELECT ?s ?p ?o ?author ?timestamp ?signature ?key WHERE {
             ${whereClause}
+            FILTER(isIRI(?s)) .
             OPTIONAL { << ?s ?p ?o >> <http://nextgraph.org/core/author> ?author } .
             OPTIONAL { << ?s ?p ?o >> <http://nextgraph.org/core/timestamp> ?timestamp } .
             OPTIONAL { << ?s ?p ?o >> <http://nextgraph.org/core/signature> ?signature } .
@@ -261,7 +298,7 @@ async function queryAllTriples(filter?: {
         }`;
 
     try {
-        const result = await ng.sparql_query(session, query, null, target);
+        const result = await withWasmLock(() => ng.sparql_query(session, query, null, target));
         if (result?.results?.bindings) {
             return result.results.bindings.map((b: any) => ({
                 subject: b.s?.value || "",
@@ -314,7 +351,7 @@ async function insertTriples(triples: Triple[]): Promise<string[]> {
     }
     insertData += " }";
 
-    const res = await ng.sparql_update(session, insertData, target);
+    const res = await withWasmLock(() => ng.sparql_update(session, insertData, target));
     return commitsFromUpdate(res);
 }
 
@@ -345,7 +382,7 @@ async function deleteTriples(triples: Triple[]): Promise<string[]> {
         }
     `;
 
-    const res = await ng.sparql_update(session, deleteQuery, target);
+    const res = await withWasmLock(() => ng.sparql_update(session, deleteQuery, target));
     return commitsFromUpdate(res);
 }
 

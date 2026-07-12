@@ -63,7 +63,47 @@ in-memory fixtures. **Not** in CI: a live NextGraph broker + wallet
 
 ## Gotchas
 
+- **RDF-star annotation rows poison a naive fold.** The gateway stores link
+  metadata as reified statements: `<< s p o >> <http://nextgraph.org/core/author>
+  "…"` (also `/timestamp`, `/signature`, `/key`). A bare `SELECT ?s ?p ?o` ALSO
+  matches these — binding `?s` to a *quoted-triple object*, not an IRI. Folding
+  such a row calls `decodeUri` on an object → `uri.startsWith is not a function`,
+  which aborts the ENTIRE fold every sync cycle (the historical A=10/B=10 C1
+  stall). Two independent guards, keep both: (1) gateway SPARQL appends
+  `FILTER(isIRI(?s))` so annotation rows never leave the gateway; (2) the
+  language fold (`foldAuthoritativeSet` + `isBaseTriple` in `translate.ts`) skips
+  any non-string term or `http://nextgraph.org/core/*` predicate, so one bad row
+  can never nuke convergence even if the gateway changes.
+- **The @ng-org/nextgraph WASM session is single-threaded / non-reentrant.** Two
+  concurrent `sparql_query` / `sparql_update` / `branch_history` calls on the same
+  session drop connections mid-response (`connection closed before message
+  completed`, surfaced client-side as status 0). Both C1 agents sync every ~3s
+  against the shared gateway, so EVERY native call is serialized through the
+  `withWasmLock` promise-chain mutex in `gateway/index.ts`. Do not call `ng.*`
+  outside the lock.
+- **The sync cursor is NOT the AD4M revision.** `commit()` advances the AD4M
+  revision to the shared store's global head, which may already contain a peer's
+  unfolded triples. Reusing it as the sync `since` lets the gateway's
+  `since === head → unchanged` short-circuit suppress those peer triples → the
+  replica stalls at its own writes. `store.getSyncCursor()` tracks the head this
+  replica has actually FOLDED and advances ONLY after a successful fold (see
+  `performSync`). Keep the two keys (`revision` vs `sync-cursor`) distinct.
+- **Shared-store rendezvous.** The gateway holds ONE wallet / session / store;
+  both C1 agents share it (consistent with C1's co-located model). `docNuri()`
+  uses the gateway's OWN `private_store_id`, ignoring the client's
+  `NEXTGRAPH_REPO_ID` template var. `/wallet/init` is idempotent AND serialized
+  through the WASM lock — a second agent's init returns the existing session
+  rather than restarting it out from under in-flight calls.
 - `deno.lock` is a build artifact and is **git-ignored** in this repo — a deno
   build leaves it dangling; do not commit it.
 - Telepresence is unavailable: the NextGraph client SDK exposes no ephemeral
   messaging channel. Do not fabricate a presence path.
+
+## Verified convergence
+
+C1 (two co-located executors, one shared Node/WASM gateway, K=10 links/agent):
+**CONVERGED — A=20, B=20 in ~5.0s, removals converged in ~6.1s**, zero
+`uri.startsWith` crashes, zero connection drops. Reproduce from
+`ad4m-wind-tunnel`:
+`VERBOSE=1 npx tsx src/main.ts --scenario c1 --branch convergence --skip-build --convergence-language nextgraph`
+(gateway must be running: `cd gateway && PORT=7779 STORAGE_PATH=<dir> npm start`).
