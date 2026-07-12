@@ -5,15 +5,22 @@
  * Communicates with the NextGraph gateway (Node.js process wrapping
  * @ng-org/nextgraph WASM) via REST endpoints.
  *
+ * The gateway rides NextGraph's native commit DAG: writes return the native
+ * commit id(s); revisions are content hashes derived from `branch_history`;
+ * sync returns the FOLD of the native CRDT (a SPARQL SELECT of the converged
+ * store) plus that native revision. No invented tokens.
+ *
  * Endpoints:
  *   GET    /status                      — health + session info
  *   POST   /wallet/init                 — initialize/load wallet
  *   GET    /session                     — session info
- *   GET    /triples                     — query all triples
+ *   GET    /revision                    — native head digest + head commit ids
+ *   GET    /history                     — raw native commit DAG
+ *   GET    /triples                     — query all triples (fold of the CRDT)
  *   GET    /triples?subject=&predicate=&object= — filtered query
- *   POST   /triples                     — add triples (SPARQL INSERT)
- *   DELETE /triples                     — remove triples (SPARQL DELETE)
- *   GET    /sync?since=<revision>       — get changes since revision
+ *   POST   /triples                     — add triples (native INSERT commit)
+ *   DELETE /triples                     — remove triples (native DELETE commit)
+ *   GET    /sync?since=<revision>       — converge against the native CRDT
  */
 
 import { getTransport } from "./adapters.js";
@@ -48,10 +55,31 @@ export interface SessionInfo {
     repoId: string;
 }
 
+/** Result of a write — the NATIVE commit id(s) NextGraph created + revision. */
+export interface WriteResult {
+    /** Native head digest after the write (content hash / version digest). */
+    revision: string | null;
+    /** Native commit id(s) produced by this write (`Commits(Vec<String>)`). */
+    commits: string[];
+}
+
+/** Native head digest + raw head commit ids from the native commit DAG. */
+export interface RevisionInfo {
+    revision: string | null;
+    heads: string[];
+}
+
+/**
+ * Result of a sync cycle. `triples` is the FULL authoritative link set —
+ * the fold of NextGraph's native commit DAG (a SPARQL SELECT of the converged
+ * store). The caller diffs it against its local cache. `revision` is the
+ * native head digest; `unchanged` is true when the caller's `since` already
+ * matched it.
+ */
 export interface SyncResponse {
-    revision: string;
-    additions: NextGraphTriple[];
-    removals: NextGraphTriple[];
+    revision: string | null;
+    triples: NextGraphTriple[];
+    unchanged: boolean;
 }
 
 export interface WalletInitParams {
@@ -154,9 +182,19 @@ export async function getTriples(filter?: {
 }
 
 /**
- * Add triples — POST /triples
+ * Native head digest + head commit ids — GET /revision.
+ * The revision is a content hash into NextGraph's own commit graph.
  */
-export async function addTriples(triples: NextGraphTriple[]): Promise<string | null> {
+export async function getRevision(): Promise<RevisionInfo | null> {
+    const transport = getTransport();
+    const resp = await transport.fetch(`${_gatewayUrl}/revision`, "GET", headers(), "");
+    return parseJson<RevisionInfo>(resp);
+}
+
+/**
+ * Add triples — POST /triples. Returns the native commit id(s) + revision.
+ */
+export async function addTriples(triples: NextGraphTriple[]): Promise<WriteResult> {
     const transport = getTransport();
     const resp = await transport.fetch(
         `${_gatewayUrl}/triples`,
@@ -164,14 +202,16 @@ export async function addTriples(triples: NextGraphTriple[]): Promise<string | n
         headers(),
         JSON.stringify({ triples }),
     );
-    const result = parseJson<{ revision: string }>(resp);
-    return result?.revision ?? null;
+    const result = parseJson<WriteResult>(resp);
+    return { revision: result?.revision ?? null, commits: result?.commits ?? [] };
 }
 
 /**
- * Remove triples — DELETE /triples
+ * Remove triples — DELETE /triples. Returns the native commit id(s) + revision.
+ * Removals carry the original triple content so NextGraph's CRDT converges the
+ * removal commit against the original add.
  */
-export async function removeTriples(triples: NextGraphTriple[]): Promise<string | null> {
+export async function removeTriples(triples: NextGraphTriple[]): Promise<WriteResult> {
     const transport = getTransport();
     const resp = await transport.fetch(
         `${_gatewayUrl}/triples`,
@@ -179,12 +219,13 @@ export async function removeTriples(triples: NextGraphTriple[]): Promise<string 
         headers(),
         JSON.stringify({ triples }),
     );
-    const result = parseJson<{ revision: string }>(resp);
-    return result?.revision ?? null;
+    const result = parseJson<WriteResult>(resp);
+    return { revision: result?.revision ?? null, commits: result?.commits ?? [] };
 }
 
 /**
- * Get changes since revision — GET /sync?since=<revision>
+ * Converge against the native CRDT — GET /sync?since=<revision>.
+ * Returns the folded authoritative triple set + native revision.
  */
 export async function syncSince(revision?: string): Promise<SyncResponse | null> {
     const params = new URLSearchParams();

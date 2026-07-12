@@ -3,15 +3,17 @@
  * a link store with indexes.
  *
  * Key scheme:
- *   links/{link-hash}                → serialized LinkExpression
- *   links-by-source/{source}/{hash}  → link-hash
- *   links-by-target/{target}/{hash}  → link-hash
- *   links-by-pred/{predicate}/{hash} → link-hash
- *   revision                         → last known sync token
+ *   links/{link-hash}                    → serialized LinkExpression
+ *   links-by-source/{source}/{hash}      → link-hash
+ *   links-by-target/{target}/{hash}      → link-hash
+ *   links-by-pred/{predicate}/{hash}     → link-hash
+ *   links-by-triple/{tripleKeyEnc}/{hash} → link-hash  (removal lookup)
+ *   revision                             → native revision (content hash)
  */
 
 import { getStorage } from "./adapters.js";
 import type { LinkExpression, PerspectiveDiff, Perspective } from "./types.js";
+import { linkTripleKey } from "./translate.js";
 
 let _hashFn: ((data: string) => string) | null = null;
 
@@ -48,6 +50,16 @@ function predIndexKey(predicate: string, linkHash: string): string {
     return `links-by-pred/${predicate}/${linkHash}`;
 }
 
+/**
+ * Index key for the reverse "triple identity → link hash" lookup used when a
+ * removal is detected during sync (we only know s/p/o and must recover the
+ * original stored link). The triple key is base64-ish-encoded to keep the
+ * separator (`|`) and any embedded slashes out of the KV key namespace.
+ */
+function tripleIndexKey(tripleKeyStr: string, linkHash: string): string {
+    return `links-by-triple/${encodeURIComponent(tripleKeyStr)}/${linkHash}`;
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -75,6 +87,7 @@ export function putLink(link: LinkExpression): string {
     if (source) storage.put(sourceIndexKey(source, h), h);
     if (target) storage.put(targetIndexKey(target, h), h);
     if (predicate) storage.put(predIndexKey(predicate, h), h);
+    storage.put(tripleIndexKey(linkTripleKey(link), h), h);
 
     return h;
 }
@@ -91,6 +104,26 @@ export function removeLink(link: LinkExpression): void {
     if (source) storage.delete(sourceIndexKey(source, h));
     if (target) storage.delete(targetIndexKey(target, h));
     if (predicate) storage.delete(predIndexKey(predicate, h));
+    storage.delete(tripleIndexKey(linkTripleKey(link), h));
+}
+
+/**
+ * Find the stored link(s) whose triple identity (s/p/o) matches the given
+ * triple key. Used by sync to recover the original link when a removal is
+ * detected (a removed triple is known only by s/p/o; the removal diff must
+ * carry the full original link, matched by content hash).
+ */
+export function findLinksByTripleKey(tripleKeyStr: string): LinkExpression[] {
+    const storage = getStorage();
+    const keys = storage.listKeys(`links-by-triple/${encodeURIComponent(tripleKeyStr)}/`);
+    const results: LinkExpression[] = [];
+    for (const k of keys) {
+        const h = storage.get(k);
+        if (!h) continue;
+        const link = getLink(h);
+        if (link) results.push(link);
+    }
+    return results;
 }
 
 export function getLink(linkHash: string): LinkExpression | null {

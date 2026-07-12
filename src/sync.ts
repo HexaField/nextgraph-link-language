@@ -1,6 +1,15 @@
 /**
- * Sync logic — polls the NextGraph gateway for remote changes
- * and applies the diff to the local store.
+ * Sync logic — rides NextGraph's native CRDT.
+ *
+ * NextGraph converges commits natively through its broker into a single
+ * merged store. The gateway exposes the FOLD of that native commit DAG (a
+ * SPARQL SELECT of the converged store) plus the native revision (a content
+ * hash derived from `branch_history`). This module folds that authoritative
+ * set against the local cache to produce the AD4M PerspectiveDiff.
+ *
+ * There is NO snapshot-diffing of an in-memory change log and NO invented
+ * revision token. The native CRDT is the merge authority; the local KV store
+ * is a derived cache.
  *
  * Uses Transport and Storage adapters (never imports ad4m:host directly).
  */
@@ -8,35 +17,33 @@
 import type { PerspectiveDiff, LinkExpression } from "./types.js";
 import * as store from "./store.js";
 import * as api from "./nextgraph-api.js";
-import { tripleToLink, tripleKey, computeTripleDiff, linkToTriple } from "./translate.js";
+import { tripleToLink, tripleKey } from "./translate.js";
 import type { NextGraphTriple } from "./nextgraph-api.js";
 
 // ---------------------------------------------------------------------------
 // Known triple tracking
 // ---------------------------------------------------------------------------
 
-/** Set of triple keys we've already seen / applied locally. */
+/**
+ * Triple keys we have folded into the local cache. This mirrors the local
+ * materialised set and lets us detect removals (present locally, absent in the
+ * native fold) without re-deriving them from a mutable log.
+ */
 let _knownTripleKeys: Set<string> = new Set();
 
-/**
- * Reset the known triple set (called during init or teardown).
- */
+/** Reset the known triple set (called during init or teardown). */
 export function resetKnownTriples(): void {
     _knownTripleKeys = new Set();
 }
 
-/**
- * Mark triples as known (called after commit).
- */
+/** Mark triples as known (called after a local commit). */
 export function markTriplesKnown(triples: NextGraphTriple[]): void {
     for (const t of triples) {
         _knownTripleKeys.add(tripleKey(t));
     }
 }
 
-/**
- * Mark a single triple key as removed from known set.
- */
+/** Mark a single triple key as removed from the known set (after a removal). */
 export function unmarkTripleKnown(key: string): void {
     _knownTripleKeys.delete(key);
 }
@@ -46,77 +53,80 @@ export function unmarkTripleKnown(key: string): void {
 // ---------------------------------------------------------------------------
 
 /**
- * Perform a sync cycle: fetch remote triples from the gateway,
- * compute the diff against known state, apply to local store.
+ * Perform a sync cycle by folding the native CRDT:
+ *
+ * 1. Ask the gateway to converge against NextGraph's native commit DAG and
+ *    return the folded authoritative triple set + native revision.
+ * 2. Bind the local revision to that native revision (a content hash).
+ * 3. Diff the authoritative set against the local cache:
+ *      - addition  = present remotely, absent locally
+ *      - removal   = present locally, absent remotely
+ *    Removals carry the ORIGINAL link (reconstructed from the local store so
+ *    the diff references the exact content hash of the removed link).
+ * 4. Apply the diff to the local cache.
  */
 export async function performSync(): Promise<PerspectiveDiff> {
     const currentRevision = store.getRevision() || undefined;
 
-    // Try incremental sync first
     const syncResp = await api.syncSince(currentRevision);
 
-    if (syncResp) {
-        // Gateway supports incremental sync — use the provided diff
-        if (syncResp.revision) {
-            store.setRevision(syncResp.revision);
-        }
-
-        const additions: LinkExpression[] = syncResp.additions.map(tripleToLink);
-        const removals: LinkExpression[] = syncResp.removals.map(tripleToLink);
-
-        // Update known triple keys
-        for (const t of syncResp.additions) {
-            _knownTripleKeys.add(tripleKey(t));
-        }
-        for (const t of syncResp.removals) {
-            _knownTripleKeys.delete(tripleKey(t));
-        }
-
-        // Apply to local store
-        const diff: PerspectiveDiff = { additions, removals };
-        if (additions.length > 0 || removals.length > 0) {
-            store.applyDiff(diff);
-        }
-
-        return diff;
+    if (!syncResp) {
+        // Gateway unreachable / errored — no convergence this cycle. Return an
+        // empty diff rather than fabricating a full-fetch fallback with a fake
+        // timestamp revision.
+        return { additions: [], removals: [] };
     }
 
-    // Fallback: full triple fetch + diff computation
-    const remoteTriples = await api.getTriples();
+    // Bind to the native revision (content hash of the native head set).
+    if (syncResp.revision !== null && syncResp.revision !== undefined) {
+        store.setRevision(syncResp.revision);
+    }
 
-    const { additions: newTriples, removals: removedKeys } = computeTripleDiff(
-        _knownTripleKeys,
-        remoteTriples,
-    );
+    if (syncResp.unchanged) {
+        // Local replica already at the native head.
+        return { additions: [], removals: [] };
+    }
 
-    const additions: LinkExpression[] = newTriples.map(tripleToLink);
+    return foldAuthoritativeSet(syncResp.triples);
+}
 
-    // For removals, we need to find the links in our store that correspond
-    // to the removed triple keys
+/**
+ * Fold an authoritative triple set (the native CRDT projection) against the
+ * local cache, producing the diff and applying it.
+ *
+ * Exported for regression testing of the convergence semantics against the
+ * exact native triple shape, without a live broker.
+ */
+export function foldAuthoritativeSet(remoteTriples: NextGraphTriple[]): PerspectiveDiff {
+    const remoteKeys = new Set<string>();
+
+    const additions: LinkExpression[] = [];
+    for (const t of remoteTriples) {
+        const key = tripleKey(t);
+        remoteKeys.add(key);
+        if (!_knownTripleKeys.has(key)) {
+            additions.push(tripleToLink(t));
+        }
+    }
+
+    // Removals: known locally but absent from the authoritative set. Recover
+    // the ORIGINAL link(s) from the local store by matching triple identity
+    // (source/predicate/target) so the removal diff carries the exact content
+    // hash of the link that was added.
     const removals: LinkExpression[] = [];
-    for (const key of removedKeys) {
-        const [subject, predicate, object] = key.split("|");
-        // Query local store for matching links
-        const matching = store.queryLinks({ source: subject });
-        for (const link of matching) {
-            if (link.data.target === object &&
-                (link.data.predicate || "") === (predicate || "")) {
-                removals.push(link);
-            }
+    for (const key of _knownTripleKeys) {
+        if (remoteKeys.has(key)) continue;
+        for (const original of store.findLinksByTripleKey(key)) {
+            removals.push(original);
         }
     }
 
-    // Update known triple keys
-    _knownTripleKeys = new Set(remoteTriples.map(tripleKey));
+    // Reconcile the known set to exactly mirror the authoritative fold.
+    _knownTripleKeys = remoteKeys;
 
-    // Update revision to current time (full-fetch fallback)
-    store.setRevision(`full-sync-${Date.now()}`);
-
-    // Apply to local store
     const diff: PerspectiveDiff = { additions, removals };
     if (additions.length > 0 || removals.length > 0) {
         store.applyDiff(diff);
     }
-
     return diff;
 }

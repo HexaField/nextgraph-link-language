@@ -29,11 +29,22 @@ The language runs inside the AD4M executor's Deno sandbox and communicates with 
 
 This follows the same pattern as the [Hypercore link language](https://github.com/HexaField/hypercore-link-language).
 
+## Convergence model: riding the native CRDT
+
+NextGraph is a genuine local-first CRDT with its own **content-addressed commit graph**. This link language **rides that native graph** rather than inventing a parallel one. It satisfies AD4M's `perspective-sync` contract (a hash-linked diff-DAG that converges) by delegating convergence to NextGraph:
+
+- **`currentRevision()` returns a native content hash.** The revision is derived from NextGraph's own commit DAG via the `branch_history` API: the current head set (the DAG leaves — commits not referenced as a `past` by any other commit), folded into a deterministic digest. A single head is returned verbatim as its native commit id (a 44-char content hash / `ObjectId`); concurrent heads collapse to a deterministic `ng-heads:<digest>` version-vector over the sorted head hashes. It is **never** a timestamp, random string, or sequence counter.
+- **Writes return native commit ids.** Every SPARQL `INSERT`/`DELETE` goes through NextGraph's `sparql_update`, which returns the native commit id(s) it created (`AppResponseV0::Commits`). Those are real commits in NextGraph's causal graph.
+- **Sync folds the native CRDT.** The gateway exposes the fold of NextGraph's commit DAG — a SPARQL `SELECT` over the already-converged store (the broker merges remote commits into it). The language diffs that authoritative set against its local cache. There is no in-memory change-log snapshot-diffing.
+- **Removals are first-class and content-matched.** A removal is a native SPARQL `DELETE` commit carrying the original triple's subject/predicate/object, so NextGraph's CRDT converges it against the original add across replicas. When sync detects a removal, the emitted diff carries the **original link** (recovered from the local cache by triple identity), not a placeholder.
+- **The local KV store is a derived cache.** The native commit DAG is authoritative; the indexed KV store is a projection of it for fast local queries.
+
 ## Key Features
 
-- **Local-first CRDT**: Data is stored in NextGraph's encrypted wallet with CRDT-based conflict resolution
-- **P2P sync**: Automatic peer-to-peer synchronization via NextGraph brokers
-- **RDF triples**: Links stored as SPARQL triples with full metadata (author, timestamp, proof)
+- **Local-first CRDT**: Data is stored in NextGraph's encrypted wallet with CRDT-based conflict resolution; the native commit graph is the source of truth
+- **Native-revision convergence**: `currentRevision` is a content hash into NextGraph's commit DAG (head-set digest), not an opaque token
+- **P2P sync**: Peer-to-peer synchronization via NextGraph brokers; sync folds the converged native store
+- **RDF triples**: Links stored as SPARQL triples with reified metadata (author, timestamp, signature, key)
 - **Sovereign identity**: NextGraph wallet-based identity (Ed25519)
 - **Encrypted at rest**: All data encrypted in the NextGraph wallet
 - **Offline capable**: Local reads and writes work without connectivity
@@ -74,9 +85,9 @@ Use `ad4m-cli` to publish `build/bundle.js` with the template parameters:
 
 | Capability | Status | Notes |
 |------------|--------|-------|
-| `perspective-commit` | ✅ | Store locally + push to gateway as SPARQL triples |
-| `perspective-sync` | ✅ | Poll gateway for changes, apply diff |
-| `perspective-query` | ✅ | Local indexed store (by source, target, predicate) |
+| `perspective-commit` | ✅ | Writes triples via NextGraph `sparql_update`; returns the native commit revision |
+| `perspective-sync` | ✅ | Folds NextGraph's native commit DAG; `currentRevision` is a native content hash (head-set digest) |
+| `perspective-query` | ✅ | Local indexed cache (by source, target, predicate), derived from the native store |
 | `peers` | ✅ | Basic peer tracking |
 | `telepresence` | ❌ | No ephemeral messaging API in NextGraph yet |
 
@@ -108,43 +119,48 @@ nextgraph-link-language/
 ├── tsconfig.json
 ├── src/
 │   ├── types.ts          # Shared AD4M types
-│   ├── store.ts          # Local link store with indexes
-│   ├── transport.ts      # Transport interface
-│   ├── transport-deno.ts # Deno transport (wraps httpFetch)
-│   ├── storage-interface.ts # Storage adapter interface
-│   ├── storage-deno.ts   # Deno storage adapter
-│   ├── nextgraph-api.ts  # Pure HTTP client for gateway
-│   ├── sync.ts           # Sync logic (poll + diff)
+│   ├── store.ts          # Local link cache with indexes (derived projection)
+│   ├── adapters.ts       # Transport/Storage/Runtime/Signing interfaces + singletons
+│   ├── adapters-deno.ts  # Deno adapter impls (wrap ad4m:host httpFetch/storage)
+│   ├── nextgraph-api.ts  # Pure HTTP client for the gateway
+│   ├── sync.ts           # Native-CRDT fold (rides branch_history revision)
 │   └── translate.ts      # LinkExpression ↔ NextGraph triple translation
 ├── tests/
-│   ├── store.test.ts     # Local store tests
-│   ├── translate.test.ts # Translation tests
-│   └── sync.test.ts      # Sync tests with mock transport
+│   ├── store.test.ts         # Local cache tests
+│   ├── translate.test.ts     # Translation tests
+│   ├── sync.test.ts          # Sync fold tests (mock transport)
+│   ├── convergence.test.ts   # DAG-authoritative + removal + order-independent
+│   └── native-history.test.ts # Native head-derivation + revision digest
 └── gateway/
     ├── index.ts          # NextGraph sidecar gateway (Express + WASM)
+    ├── native-history.ts # Pure native commit-DAG head/revision derivation
     ├── package.json
     └── README.md
 ```
 
 ## How Data Flows
 
-### Commit (local → remote)
+### Commit (local → native commit graph)
 
-1. `commit(diff)` called by AD4M executor
-2. Links stored in local KV store (indexed by source/target/predicate)
-3. Links translated to NextGraph triples (`linkToTriple`)
-4. Triples sent to gateway via `POST /triples`
-5. Gateway executes SPARQL INSERT on NextGraph repo
-6. NextGraph CRDT propagates to peers via broker
+1. `commit(diff)` called by AD4M executor.
+2. Links stored in the local KV cache (indexed by source/target/predicate, plus a triple-identity index for removal lookup).
+3. Links translated to NextGraph triples (`linkToTriple`), with author/timestamp/signature reified.
+4. Additions sent via `POST /triples`, removals via `DELETE /triples`.
+5. Gateway runs NextGraph `sparql_update` (INSERT/DELETE), creating **native commits**; it returns the native commit id(s) and the head-set revision.
+6. The local revision is bound to that **native revision**. NextGraph's CRDT propagates the commits to peers via the broker.
 
-### Sync (remote → local)
+### Sync (native commit graph → local)
 
-1. `sync()` called periodically by AD4M executor
-2. Gateway polled via `GET /sync?since=<revision>` for incremental changes
-3. Falls back to `GET /triples` full fetch if incremental fails
-4. New triples translated to LinkExpressions (`tripleToLink`)
-5. Diff computed and applied to local store
-6. `emitPerspectiveDiff()` notifies local subscribers
+1. `sync()` called periodically by AD4M executor.
+2. Gateway `GET /sync?since=<revision>` compares the caller's revision against the current native head digest (from `branch_history`). If equal → `unchanged`, empty payload.
+3. Otherwise the gateway returns the **fold of the native CRDT** — a SPARQL `SELECT` of the converged store (the broker has already merged remote commits) — plus the native revision.
+4. The language diffs that authoritative set against its local cache: additions = present remotely & absent locally; removals = present locally & absent remotely (the removal diff carries the **original link**, recovered from the cache by triple identity).
+5. The diff is applied to the local cache and the revision bound to the native head digest.
+6. `emitPerspectiveDiff()` notifies local subscribers.
+
+### Current revision
+
+`currentRevision()` reads `GET /revision`, which derives the head set from NextGraph's native commit DAG (`branch_history`) and returns a deterministic digest of it — a content hash into NextGraph's own graph. It reflects native convergence (remote commits merged by the broker) even between explicit syncs.
 
 ## License
 

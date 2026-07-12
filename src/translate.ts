@@ -114,38 +114,18 @@ export function triplesToDiff(
 
 /**
  * Compute a canonical key for a triple (for dedup / diff tracking).
+ * The key is over the URI-encoded subject/predicate/object — i.e. the identity
+ * of the RDF statement, independent of reified metadata (author/timestamp).
  */
 export function tripleKey(triple: NextGraphTriple): string {
     return `${triple.subject}|${triple.predicate}|${triple.object}`;
 }
 
 /**
- * Compute the diff between a set of known triples and a set of remote triples.
- *
- * Returns additions (remote has, local doesn't) and removals
- * (local has, remote doesn't).
+ * Compute the triple key for a LinkExpression — the same identity a triple
+ * derived from this link would have. Lets the local store match a removed
+ * triple (known only by s/p/o) back to the original stored link(s).
  */
-export function computeTripleDiff(
-    knownKeys: Set<string>,
-    remoteTriples: NextGraphTriple[],
-): { additions: NextGraphTriple[]; removals: Set<string> } {
-    const remoteKeys = new Set<string>();
-    const additions: NextGraphTriple[] = [];
-
-    for (const triple of remoteTriples) {
-        const key = tripleKey(triple);
-        remoteKeys.add(key);
-        if (!knownKeys.has(key)) {
-            additions.push(triple);
-        }
-    }
-
-    const removals = new Set<string>();
-    for (const key of knownKeys) {
-        if (!remoteKeys.has(key)) {
-            removals.add(key);
-        }
-    }
-
-    return { additions, removals };
+export function linkTripleKey(link: LinkExpression): string {
+    return tripleKey(linkToTriple(link));
 }

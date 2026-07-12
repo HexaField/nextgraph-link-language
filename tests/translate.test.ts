@@ -13,7 +13,7 @@ import {
     diffToTriples,
     triplesToDiff,
     tripleKey,
-    computeTripleDiff,
+    linkTripleKey,
 } from "../src/translate.js";
 
 // ---------------------------------------------------------------------------
@@ -201,7 +201,7 @@ describe("translate: triplesToDiff", () => {
 });
 
 // ---------------------------------------------------------------------------
-// tripleKey / computeTripleDiff
+// tripleKey / linkTripleKey
 // ---------------------------------------------------------------------------
 
 describe("translate: tripleKey", () => {
@@ -217,33 +217,21 @@ describe("translate: tripleKey", () => {
     });
 });
 
-describe("translate: computeTripleDiff", () => {
-    it("detects additions (remote has, local does not)", () => {
-        const known = new Set<string>();
-        const remote = [makeTriple()];
-
-        const { additions, removals } = computeTripleDiff(known, remote);
-        assert.equal(additions.length, 1);
-        assert.equal(removals.size, 0);
+describe("translate: linkTripleKey", () => {
+    it("matches the key of the triple derived from the link", () => {
+        const link = makeLink();
+        assert.equal(linkTripleKey(link), tripleKey(linkToTriple(link)));
     });
 
-    it("detects removals (local has, remote does not)", () => {
-        const t = makeTriple();
-        const known = new Set([tripleKey(t)]);
-        const remote: NextGraphTriple[] = [];
-
-        const { additions, removals } = computeTripleDiff(known, remote);
-        assert.equal(additions.length, 0);
-        assert.equal(removals.size, 1);
+    it("is independent of author/timestamp (identity is s/p/o)", () => {
+        const a = makeLink({ author: "did:key:zA", timestamp: "2020-01-01T00:00:00.000Z" });
+        const b = makeLink({ author: "did:key:zB", timestamp: "2099-01-01T00:00:00.000Z" });
+        assert.equal(linkTripleKey(a), linkTripleKey(b));
     });
 
-    it("no diff when synced", () => {
-        const t = makeTriple();
-        const known = new Set([tripleKey(t)]);
-        const remote = [t];
-
-        const { additions, removals } = computeTripleDiff(known, remote);
-        assert.equal(additions.length, 0);
-        assert.equal(removals.size, 0);
+    it("differs when the RDF statement differs", () => {
+        const a = makeLink();
+        const b = makeLink({ data: { source: "ad4m://other", target: "ad4m://object/1", predicate: "ad4m://predicate/knows" } });
+        assert.notEqual(linkTripleKey(a), linkTripleKey(b));
     });
 });

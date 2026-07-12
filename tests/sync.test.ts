@@ -1,5 +1,9 @@
 /**
- * Tests for sync logic with mock transport.
+ * Tests for sync logic — folding the native CRDT projection.
+ *
+ * The gateway returns the FOLD of NextGraph's native commit DAG (a full
+ * authoritative triple set) + the native revision. `performSync` diffs it
+ * against the local cache. These tests drive that with a mock transport.
  */
 
 import { describe, it, beforeEach } from "node:test";
@@ -30,13 +34,10 @@ class MockStorage implements StorageAdapter {
     }
 }
 
-/**
- * Mock transport that returns canned responses based on URL patterns.
- */
+/** Mock transport returning canned responses keyed by URL substring. */
 class MockTransport implements Transport {
     private responses: Map<string, TransportResponse> = new Map();
 
-    /** Register a canned response for a URL pattern. */
     respond(urlPattern: string, status: number, body: unknown): void {
         this.responses.set(urlPattern, {
             status,
@@ -51,11 +52,8 @@ class MockTransport implements Transport {
         _headers: Record<string, string>,
         _body: string,
     ): Promise<TransportResponse> {
-        // Try exact match first, then prefix match
         for (const [pattern, resp] of this.responses) {
-            if (url.includes(pattern)) {
-                return resp;
-            }
+            if (url.includes(pattern)) return resp;
         }
         return { status: 404, headers: {}, body: "Not found" };
     }
@@ -80,6 +78,20 @@ function makeTriple(overrides?: Partial<NextGraphTriple>): NextGraphTriple {
     };
 }
 
+function makeLink(overrides?: Partial<LinkExpression["data"]>): LinkExpression {
+    return {
+        author: "did:key:z6MkTest",
+        timestamp: "2026-01-01T00:00:00.000Z",
+        data: {
+            source: "ad4m://subject/1",
+            target: "ad4m://object/1",
+            predicate: "ad4m://predicate/knows",
+            ...overrides,
+        },
+        proof: { signature: "", key: "" },
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Setup
 // ---------------------------------------------------------------------------
@@ -96,18 +108,28 @@ function setup(): void {
 }
 
 // ---------------------------------------------------------------------------
-// Tests
+// Tests — folding the authoritative native set
 // ---------------------------------------------------------------------------
 
-describe("sync: performSync with incremental sync", () => {
+describe("sync: performSync folds the native CRDT projection", () => {
     beforeEach(setup);
 
-    it("applies additions from gateway sync response", async () => {
-        const triple = makeTriple();
+    it("binds the local revision to the native revision", async () => {
         mockTransport.respond("/sync", 200, {
-            revision: "rev-1",
-            additions: [triple],
-            removals: [],
+            revision: "AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHHIIIIJJJJKKKK", // 44-char native CID
+            triples: [makeTriple()],
+            unchanged: false,
+        });
+
+        await performSync();
+        assert.equal(store.getRevision(), "AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHHIIIIJJJJKKKK");
+    });
+
+    it("applies additions present in the native fold but absent locally", async () => {
+        mockTransport.respond("/sync", 200, {
+            revision: "rev-native-1",
+            triples: [makeTriple()],
+            unchanged: false,
         });
 
         const diff = await performSync();
@@ -116,115 +138,70 @@ describe("sync: performSync with incremental sync", () => {
         assert.equal(diff.removals.length, 0);
         assert.equal(diff.additions[0].data.source, "ad4m://subject/1");
         assert.equal(diff.additions[0].data.target, "ad4m://object/1");
-
-        // Verify stored in local store
         assert.equal(store.allLinks().links.length, 1);
-        assert.equal(store.getRevision(), "rev-1");
     });
 
-    it("applies removals from gateway sync response", async () => {
-        // First add a link locally
-        const link: LinkExpression = {
-            author: "did:key:z6MkTest",
-            timestamp: "2026-01-01T00:00:00.000Z",
-            data: {
-                source: "ad4m://subject/1",
-                target: "ad4m://object/1",
-                predicate: "ad4m://predicate/knows",
-            },
-            proof: { signature: "", key: "" },
-        };
+    it("detects removals: known locally but absent from the native fold", async () => {
+        // Seed local cache with a link + mark its triple known.
+        const link = makeLink({ source: "ad4m://old" });
         store.putLink(link);
+        markTriplesKnown([linkToTriple(link)]);
         assert.equal(store.allLinks().links.length, 1);
 
-        const triple = makeTriple();
+        // Native fold no longer contains it → removal, carrying the original.
         mockTransport.respond("/sync", 200, {
-            revision: "rev-2",
-            additions: [],
-            removals: [triple],
+            revision: "rev-native-2",
+            triples: [],
+            unchanged: false,
         });
 
         const diff = await performSync();
 
         assert.equal(diff.additions.length, 0);
         assert.equal(diff.removals.length, 1);
-        assert.equal(store.getRevision(), "rev-2");
+        assert.equal(diff.removals[0].data.source, "ad4m://old");
+        // The removal carries the ORIGINAL link content (author preserved).
+        assert.equal(diff.removals[0].author, "did:key:z6MkTest");
+        assert.equal(store.allLinks().links.length, 0);
     });
 
-    it("returns empty diff when no changes", async () => {
+    it("returns empty diff and does not re-add when native head is unchanged", async () => {
+        store.setRevision("rev-native-head");
         mockTransport.respond("/sync", 200, {
-            revision: "rev-0",
-            additions: [],
-            removals: [],
+            revision: "rev-native-head",
+            triples: [],
+            unchanged: true,
         });
 
         const diff = await performSync();
         assert.equal(diff.additions.length, 0);
         assert.equal(diff.removals.length, 0);
     });
-});
 
-describe("sync: performSync with full fetch fallback", () => {
-    beforeEach(setup);
-
-    it("falls back to full triple fetch when sync endpoint returns error", async () => {
-        // Make /sync fail
-        mockTransport.respond("/sync", 500, "Internal error");
-
-        // But /triples returns data
-        const triple = makeTriple({ subject: "ad4m://new/item" });
-        mockTransport.respond("/triples", 200, { triples: [triple] });
-
-        const diff = await performSync();
-
-        assert.equal(diff.additions.length, 1);
-        assert.equal(diff.additions[0].data.source, "ad4m://new/item");
-    });
-
-    it("detects removals in full-fetch mode", async () => {
-        // Mark a triple as known
-        const oldTriple = makeTriple({ subject: "ad4m://old" });
-        markTriplesKnown([oldTriple]);
-
-        // Add corresponding link to local store
-        const oldLink: LinkExpression = {
-            author: "did:key:z6MkTest",
-            timestamp: "2026-01-01T00:00:00.000Z",
-            data: { source: "ad4m://old", target: "ad4m://object/1", predicate: "ad4m://predicate/knows" },
-            proof: { signature: "", key: "" },
-        };
-        store.putLink(oldLink);
-
-        // /sync fails, /triples returns different set (old triple gone)
-        mockTransport.respond("/sync", 500, "error");
-        const newTriple = makeTriple({ subject: "ad4m://new" });
-        mockTransport.respond("/triples", 200, { triples: [newTriple] });
-
-        const diff = await performSync();
-
-        // Should have one addition (new) and one removal (old)
-        assert.equal(diff.additions.length, 1);
-        assert.equal(diff.additions[0].data.source, "ad4m://new");
-        assert.equal(diff.removals.length, 1);
-        assert.equal(diff.removals[0].data.source, "ad4m://old");
-    });
-});
-
-describe("sync: markTriplesKnown", () => {
-    beforeEach(setup);
-
-    it("prevents duplicates on subsequent syncs", async () => {
+    it("does not re-add a triple already folded (idempotent across syncs)", async () => {
         const triple = makeTriple();
-
-        // First sync — returns the triple
-        mockTransport.respond("/sync", 500, "error");
-        mockTransport.respond("/triples", 200, { triples: [triple] });
+        mockTransport.respond("/sync", 200, {
+            revision: "rev-a",
+            triples: [triple],
+            unchanged: false,
+        });
 
         const diff1 = await performSync();
         assert.equal(diff1.additions.length, 1);
 
-        // Second sync — same triple, should be no additions
+        // Same authoritative set on the next cycle → no new additions.
         const diff2 = await performSync();
         assert.equal(diff2.additions.length, 0);
+        assert.equal(diff2.removals.length, 0);
+    });
+
+    it("returns an empty diff (no fake full-fetch) when the gateway errors", async () => {
+        mockTransport.respond("/sync", 500, "Internal error");
+
+        const diff = await performSync();
+        assert.equal(diff.additions.length, 0);
+        assert.equal(diff.removals.length, 0);
+        // No fabricated full-sync-<timestamp> revision was written.
+        assert.equal(store.getRevision(), null);
     });
 });

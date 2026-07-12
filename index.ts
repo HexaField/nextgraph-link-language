@@ -21,11 +21,11 @@ import {
     emitPerspectiveDiff,
 } from "@coasys/ad4m-ldk";
 
-import type { PerspectiveDiff, LinkExpression } from "./src/types.js";
+import type { PerspectiveDiff } from "./src/types.js";
 import * as store from "./src/store.js";
-import { performSync, resetKnownTriples, markTriplesKnown } from "./src/sync.js";
+import { performSync, resetKnownTriples, markTriplesKnown, unmarkTripleKnown } from "./src/sync.js";
 import * as api from "./src/nextgraph-api.js";
-import { diffToTriples, linkToTriple, tripleKey } from "./src/translate.js";
+import { diffToTriples, tripleKey } from "./src/translate.js";
 
 // Adapter imports (interfaces for singletons, Deno impls for init)
 import { initTransport, initStorage } from "./src/adapters.js";
@@ -154,40 +154,46 @@ const language = defineLanguage({
     // -----------------------------------------------------------------------
     commit: {
         async commit(diff: PerspectiveDiff) {
-            // 1. Store links locally
+            // 1. Store links in the local (derived) cache.
             store.applyDiff(diff);
 
-            // 2. If not configured, local-only mode
+            // 2. If not configured, local-only mode. The revision is a content
+            //    hash of the local diff (no native DAG available yet).
             if (!configured) {
+                const localRev = hash(JSON.stringify(diff));
+                store.setRevision(localRev);
                 emitPerspectiveDiff(diff);
-                return store.getRevision() || hash(JSON.stringify(diff));
+                return localRev;
             }
 
-            // 3. Ensure gateway connection
+            // 3. Ensure gateway connection.
             await ensureConnected();
 
-            // 4. Translate links to triples and push to gateway
+            // 4. Translate links to triples and write to the native store. Each
+            //    write returns the NATIVE commit id(s) + the native revision
+            //    (a content hash derived from NextGraph's commit DAG).
             const { additions, removals } = diffToTriples(diff);
 
             if (additions.length > 0) {
-                const rev = await api.addTriples(additions);
-                if (rev) store.setRevision(rev);
+                const result = await api.addTriples(additions);
+                if (result.revision) store.setRevision(result.revision);
                 markTriplesKnown(additions);
             }
 
             if (removals.length > 0) {
-                const rev = await api.removeTriples(removals);
-                if (rev) store.setRevision(rev);
-                // Remove from known set
+                const result = await api.removeTriples(removals);
+                if (result.revision) store.setRevision(result.revision);
                 for (const t of removals) {
-                    // sync module tracks these
+                    unmarkTripleKnown(tripleKey(t));
                 }
             }
 
-            // 5. Emit diff so other local subscribers are notified
+            // 5. Emit diff so other local subscribers are notified.
             emitPerspectiveDiff(diff);
 
-            return store.getRevision() || "";
+            // 6. Return the native revision. Fall back to a content hash of the
+            //    diff only if the gateway did not report one (offline write).
+            return store.getRevision() || hash(JSON.stringify(diff));
         },
     },
 
@@ -215,7 +221,25 @@ const language = defineLanguage({
             return store.allLinks();
         },
 
+        /**
+         * The current revision is the NATIVE NextGraph head digest — a content
+         * hash into NextGraph's own commit DAG (derived from `branch_history`),
+         * NOT a timestamp or random token. When configured, we read it live
+         * from the gateway so it reflects native convergence (e.g. remote
+         * commits merged by the broker since our last sync); the locally-stored
+         * native revision is the fallback if the gateway is momentarily
+         * unreachable. Unconfigured local-only mode returns the stored
+         * content-hash revision.
+         */
         async currentRevision() {
+            if (configured) {
+                await ensureConnected();
+                const info = await api.getRevision();
+                if (info && info.revision !== null && info.revision !== undefined) {
+                    store.setRevision(info.revision);
+                    return info.revision;
+                }
+            }
             return store.getRevision() || "";
         },
     },

@@ -4,11 +4,26 @@
  * A Node.js Express server wrapping the @ng-org/nextgraph WASM SDK,
  * exposing a REST API for the NextGraph Link Language.
  *
- * The gateway manages:
- * - Wallet creation/loading/recovery
- * - Session lifecycle
- * - SPARQL triple operations (INSERT, DELETE, SELECT)
- * - Change tracking for incremental sync
+ * ## Convergence model (why this gateway rides the native CRDT)
+ *
+ * NextGraph is a genuine local-first CRDT with its own content-addressed
+ * commit graph (Role A — the convergence substrate). This gateway does NOT
+ * invent its own revision scheme or snapshot-diff an in-memory log. Instead:
+ *
+ *   - Every SPARQL write (`sparql_update`) returns the native commit id(s) it
+ *     created (`AppResponseV0::Commits(Vec<String>)`). We surface those.
+ *   - `currentRevision` is derived from the NATIVE commit DAG via
+ *     `branch_history`: the head set (DAG leaves) folded into a deterministic
+ *     digest. It is a real content hash into NextGraph's graph — never
+ *     `Date.now()`/random.
+ *   - The materialised triple set is the FOLD of the native CRDT: a SPARQL
+ *     SELECT against the converged store. The broker has already merged remote
+ *     commits into that store, so reading it IS reading the merged DAG.
+ *   - Removals are native SPARQL DELETE commits carrying the original triple;
+ *     they converge through NextGraph's CRDT against the original add.
+ *
+ * The gateway keeps NO authoritative link state of its own. NextGraph is the
+ * source of truth; this process is a thin, stateless HTTP shell over it.
  *
  * Usage:
  *   STORAGE_PATH=/path/to/data PORT=7779 tsx index.ts
@@ -24,6 +39,9 @@ import * as ng from "@ng-org/nextgraph";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
+
+import type { NativeHistory } from "./native-history.js";
+import { deriveHeads, revisionFromHistory } from "./native-history.js";
 
 const app = express();
 app.use(express.json({ limit: "10mb" }));
@@ -44,14 +62,6 @@ let walletLoaded: boolean = false;
 let walletPath: string = "";
 let walletPassword: string = WALLET_PASS;
 
-// Change tracking for incremental sync
-interface ChangeEntry {
-    revision: string;
-    timestamp: number;
-    additions: Triple[];
-    removals: Triple[];
-}
-
 interface Triple {
     subject: string;
     predicate: string;
@@ -60,14 +70,6 @@ interface Triple {
     timestamp?: string;
     signature?: string;
     key?: string;
-}
-
-const changeLog: ChangeEntry[] = [];
-let currentRevision: string = "0";
-
-function nextRevision(): string {
-    currentRevision = `rev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    return currentRevision;
 }
 
 // ---------------------------------------------------------------------------
@@ -175,10 +177,11 @@ async function loadOrCreateWallet(storagePath: string, password?: string): Promi
 }
 
 // ---------------------------------------------------------------------------
-// SPARQL helpers
+// NURI helpers
 // ---------------------------------------------------------------------------
 
-function tripleToNuri(triple: Triple): string {
+/** The document/branch NURI we operate against (`did:ng:...`). */
+function docNuri(): string {
     let target = repoId;
     if (target.startsWith("did:ng:repo:")) {
         target = target.replace("did:ng:repo:", "did:ng:");
@@ -190,6 +193,46 @@ function escapeValue(val: string): string {
     return val.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
+// ---------------------------------------------------------------------------
+// Native commit-DAG access
+// ---------------------------------------------------------------------------
+
+/**
+ * Read the NATIVE commit DAG for our document from NextGraph.
+ *
+ * `branch_history` returns `AppHistoryJs` (see native-history.ts). This is the
+ * authoritative causal graph the CRDT converges — we ride it rather than
+ * inventing our own. Returns an empty history if unavailable (pre-first-commit
+ * or a backend that has not populated history yet).
+ */
+async function nativeHistory(): Promise<NativeHistory> {
+    if (!session) return { history: [], swimlane_state: [] };
+    try {
+        const res: any = await ng.branch_history(session, docNuri());
+        if (res && Array.isArray(res.history)) {
+            return {
+                history: res.history as NativeHistory["history"],
+                swimlane_state: Array.isArray(res.swimlane_state) ? res.swimlane_state : [],
+            };
+        }
+    } catch (e) {
+        console.error("[gateway] branch_history failed:", e);
+    }
+    return { history: [], swimlane_state: [] };
+}
+
+/**
+ * The AD4M-facing revision: a deterministic digest over the NATIVE head set.
+ * Real content hash into NextGraph's commit graph, or `null` at genesis.
+ */
+async function currentRevision(): Promise<string | null> {
+    return revisionFromHistory(await nativeHistory());
+}
+
+// ---------------------------------------------------------------------------
+// SPARQL — read (fold of the native CRDT) + write (native commits)
+// ---------------------------------------------------------------------------
+
 async function queryAllTriples(filter?: {
     subject?: string;
     predicate?: string;
@@ -197,20 +240,15 @@ async function queryAllTriples(filter?: {
 }): Promise<Triple[]> {
     if (!session) return [];
 
-    let target = repoId;
-    if (target.startsWith("did:ng:repo:")) {
-        target = target.replace("did:ng:repo:", "did:ng:");
-    }
+    const target = docNuri();
 
     let whereClause = "?s ?p ?o .";
-    if (filter?.subject) {
-        whereClause = `<${filter.subject}> ?p ?o . BIND(<${filter.subject}> AS ?s) .`;
-    }
-    if (filter?.predicate) {
-        whereClause = `?s <${filter.predicate}> ?o . BIND(<${filter.predicate}> AS ?p) .`;
-    }
     if (filter?.subject && filter?.predicate) {
         whereClause = `<${filter.subject}> <${filter.predicate}> ?o . BIND(<${filter.subject}> AS ?s) . BIND(<${filter.predicate}> AS ?p) .`;
+    } else if (filter?.subject) {
+        whereClause = `<${filter.subject}> ?p ?o . BIND(<${filter.subject}> AS ?s) .`;
+    } else if (filter?.predicate) {
+        whereClause = `?s <${filter.predicate}> ?o . BIND(<${filter.predicate}> AS ?p) .`;
     }
 
     const query = `
@@ -242,13 +280,21 @@ async function queryAllTriples(filter?: {
     return [];
 }
 
-async function insertTriples(triples: Triple[]): Promise<void> {
-    if (!session || triples.length === 0) return;
+/** Normalize `sparql_update`'s `Commits(Vec<String>)` result to string[]. */
+function commitsFromUpdate(result: any): string[] {
+    if (Array.isArray(result)) return result.filter((x) => typeof x === "string");
+    if (result && Array.isArray(result.commits)) return result.commits;
+    return [];
+}
 
-    let target = repoId;
-    if (target.startsWith("did:ng:repo:")) {
-        target = target.replace("did:ng:repo:", "did:ng:");
-    }
+/**
+ * Apply a SPARQL INSERT of the given triples. Returns the NATIVE commit id(s)
+ * NextGraph created for this write (its own content-addressed commits).
+ */
+async function insertTriples(triples: Triple[]): Promise<string[]> {
+    if (!session || triples.length === 0) return [];
+
+    const target = docNuri();
 
     let insertData = "INSERT DATA { ";
     for (const t of triples) {
@@ -268,16 +314,20 @@ async function insertTriples(triples: Triple[]): Promise<void> {
     }
     insertData += " }";
 
-    await ng.sparql_update(session, insertData, target);
+    const res = await ng.sparql_update(session, insertData, target);
+    return commitsFromUpdate(res);
 }
 
-async function deleteTriples(triples: Triple[]): Promise<void> {
-    if (!session || triples.length === 0) return;
+/**
+ * Apply a SPARQL DELETE of the given triples (matched by their original
+ * subject/predicate/object — i.e. the original link content). Returns the
+ * NATIVE commit id(s) for the removal. NextGraph's CRDT converges this removal
+ * commit against the original add across replicas.
+ */
+async function deleteTriples(triples: Triple[]): Promise<string[]> {
+    if (!session || triples.length === 0) return [];
 
-    let target = repoId;
-    if (target.startsWith("did:ng:repo:")) {
-        target = target.replace("did:ng:repo:", "did:ng:");
-    }
+    const target = docNuri();
 
     const values = triples
         .map(t => `(<${t.subject}> <${t.predicate}> <${t.object}>)`)
@@ -295,7 +345,8 @@ async function deleteTriples(triples: Triple[]): Promise<void> {
         }
     `;
 
-    await ng.sparql_update(session, deleteQuery, target);
+    const res = await ng.sparql_update(session, deleteQuery, target);
+    return commitsFromUpdate(res);
 }
 
 // ---------------------------------------------------------------------------
@@ -306,7 +357,7 @@ async function deleteTriples(triples: Triple[]): Promise<void> {
 app.get("/status", (_req, res) => {
     res.json({
         ok: true,
-        version: "0.1.0",
+        version: "0.2.0",
         sessionActive: session !== null,
         repoId: repoId || undefined,
         walletLoaded,
@@ -316,7 +367,7 @@ app.get("/status", (_req, res) => {
 // POST /wallet/init — initialize/load wallet
 app.post("/wallet/init", async (req, res) => {
     try {
-        const { storagePath, password, name } = req.body || {};
+        const { storagePath, password } = req.body || {};
         const storage = storagePath || STORAGE_PATH;
         await loadOrCreateWallet(storage, password);
         res.json({
@@ -344,7 +395,43 @@ app.get("/session", (_req, res) => {
     });
 });
 
-// GET /triples — query all (or filtered) triples
+// GET /revision — native head digest + raw head commit ids
+app.get("/revision", async (_req, res) => {
+    if (!session) {
+        return res.status(503).json({ error: "No active session" });
+    }
+    try {
+        const history = await nativeHistory();
+        res.json({
+            revision: revisionFromHistory(history),
+            heads: deriveHeads(history),
+        });
+    } catch (e: any) {
+        console.error("[gateway] GET /revision error:", e);
+        res.status(500).json({ error: e.message || String(e) });
+    }
+});
+
+// GET /history — raw native commit DAG (for folding / inspection)
+app.get("/history", async (_req, res) => {
+    if (!session) {
+        return res.status(503).json({ error: "No active session" });
+    }
+    try {
+        const history = await nativeHistory();
+        res.json({
+            revision: revisionFromHistory(history),
+            heads: deriveHeads(history),
+            history: history.history,
+            swimlane_state: history.swimlane_state ?? [],
+        });
+    } catch (e: any) {
+        console.error("[gateway] GET /history error:", e);
+        res.status(500).json({ error: e.message || String(e) });
+    }
+});
+
+// GET /triples — query all (or filtered) triples (fold of the native CRDT)
 app.get("/triples", async (req, res) => {
     if (!session) {
         return res.status(503).json({ error: "No active session" });
@@ -359,14 +446,14 @@ app.get("/triples", async (req, res) => {
         const triples = await queryAllTriples(
             Object.keys(filter).length > 0 ? filter : undefined,
         );
-        res.json({ triples });
+        res.json({ triples, revision: await currentRevision() });
     } catch (e: any) {
         console.error("[gateway] GET /triples error:", e);
         res.status(500).json({ error: e.message || String(e) });
     }
 });
 
-// POST /triples — add triples
+// POST /triples — add triples (native INSERT commit)
 app.post("/triples", async (req, res) => {
     if (!session) {
         return res.status(503).json({ error: "No active session" });
@@ -378,25 +465,20 @@ app.post("/triples", async (req, res) => {
             return res.status(400).json({ error: "triples array required" });
         }
 
-        await insertTriples(triples);
-        const rev = nextRevision();
-
-        // Log the change
-        changeLog.push({
-            revision: rev,
-            timestamp: Date.now(),
-            additions: triples,
-            removals: [],
+        const commits = await insertTriples(triples);
+        // Revision is derived from the native DAG *after* the write lands.
+        res.json({
+            revision: await currentRevision(),
+            commits,
+            inserted: triples.length,
         });
-
-        res.json({ revision: rev, inserted: triples.length });
     } catch (e: any) {
         console.error("[gateway] POST /triples error:", e);
         res.status(500).json({ error: e.message || String(e) });
     }
 });
 
-// DELETE /triples — remove triples
+// DELETE /triples — remove triples (native DELETE commit, matched by content)
 app.delete("/triples", async (req, res) => {
     if (!session) {
         return res.status(503).json({ error: "No active session" });
@@ -408,73 +490,47 @@ app.delete("/triples", async (req, res) => {
             return res.status(400).json({ error: "triples array required" });
         }
 
-        await deleteTriples(triples);
-        const rev = nextRevision();
-
-        // Log the change
-        changeLog.push({
-            revision: rev,
-            timestamp: Date.now(),
-            additions: [],
-            removals: triples,
+        const commits = await deleteTriples(triples);
+        res.json({
+            revision: await currentRevision(),
+            commits,
+            deleted: triples.length,
         });
-
-        res.json({ revision: rev, deleted: triples.length });
     } catch (e: any) {
         console.error("[gateway] DELETE /triples error:", e);
         res.status(500).json({ error: e.message || String(e) });
     }
 });
 
-// GET /sync?since=<revision> — incremental sync
-app.get("/sync", (req, res) => {
-    const since = req.query.since ? String(req.query.since) : undefined;
+// GET /sync?since=<revision> — converge against the native CRDT
+//
+// The materialised triple set is the FOLD of NextGraph's commit DAG (a SPARQL
+// SELECT against the already-converged store). We return that full set plus
+// the native revision. When `since` already equals the current native
+// revision, nothing changed → empty payload. The caller diffs the returned
+// authoritative set against its local cache (add = present remotely & absent
+// locally; remove = absent remotely & present locally). This is genuine
+// native-CRDT convergence: the broker merged remote commits into the store, so
+// reading the store IS reading the merged DAG.
+app.get("/sync", async (req, res) => {
+    if (!session) {
+        return res.status(503).json({ error: "No active session" });
+    }
+    try {
+        const since = req.query.since ? String(req.query.since) : undefined;
+        const revision = await currentRevision();
 
-    if (!since) {
-        // No since token — return all changes
-        const allAdditions: Triple[] = [];
-        const allRemovals: Triple[] = [];
-        for (const entry of changeLog) {
-            allAdditions.push(...entry.additions);
-            allRemovals.push(...entry.removals);
+        if (since && revision && since === revision) {
+            // Local replica is already at the native head — nothing to send.
+            return res.json({ revision, triples: [], unchanged: true });
         }
-        return res.json({
-            revision: currentRevision,
-            additions: allAdditions,
-            removals: allRemovals,
-        });
-    }
 
-    // Find changes since the given revision
-    const sinceIndex = changeLog.findIndex(e => e.revision === since);
-    if (sinceIndex === -1) {
-        // Unknown revision — return everything
-        const allAdditions: Triple[] = [];
-        const allRemovals: Triple[] = [];
-        for (const entry of changeLog) {
-            allAdditions.push(...entry.additions);
-            allRemovals.push(...entry.removals);
-        }
-        return res.json({
-            revision: currentRevision,
-            additions: allAdditions,
-            removals: allRemovals,
-        });
+        const triples = await queryAllTriples();
+        res.json({ revision, triples, unchanged: false });
+    } catch (e: any) {
+        console.error("[gateway] GET /sync error:", e);
+        res.status(500).json({ error: e.message || String(e) });
     }
-
-    // Aggregate changes after the since revision
-    const additions: Triple[] = [];
-    const removals: Triple[] = [];
-    for (let i = sinceIndex + 1; i < changeLog.length; i++) {
-        additions.push(...changeLog[i].additions);
-        removals.push(...changeLog[i].removals);
-    }
-
-    res.json({
-        revision: currentRevision,
-        additions,
-        removals,
-    });
 });
 
 // ---------------------------------------------------------------------------
