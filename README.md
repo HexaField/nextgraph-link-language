@@ -79,7 +79,6 @@ Use `ad4m-cli` to publish `build/bundle.js` with the template parameters:
 | `perspective-query` | ✅ | Local indexed store (by source, target, predicate) |
 | `peers` | ✅ | Basic peer tracking |
 | `telepresence` | ❌ | No ephemeral messaging API in NextGraph yet |
-| `interactions` | ❌ | Not applicable for link languages |
 
 ## Development
 
